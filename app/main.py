@@ -48,12 +48,22 @@ uploads_dir = Path(settings.uploads_dir)
 uploads_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=str(uploads_dir)), name="uploads")
 
+api_routers = [
+    auth.router,
+    users.router,
+    providers.router,
+    menu.router,
+    orders.router,
+    subscriptions.router,
+    payments.router,
+    feedback.router,
+]
 
-app.include_router(auth.router, prefix=settings.api_prefix)
-app.include_router(users.router, prefix=settings.api_prefix)
-app.include_router(providers.router, prefix=settings.api_prefix)
-app.include_router(menu.router, prefix=settings.api_prefix)
-app.include_router(orders.router, prefix=settings.api_prefix)
-app.include_router(subscriptions.router, prefix=settings.api_prefix)
-app.include_router(payments.router, prefix=settings.api_prefix)
-app.include_router(feedback.router, prefix=settings.api_prefix)
+for router in api_routers:
+    app.include_router(router, prefix=settings.api_prefix)
+
+# Keep legacy unversioned routes working for deployed clients that still call
+# `/auth/...`, `/users/...`, etc. Hide these aliases from OpenAPI so the docs
+# stay focused on the canonical versioned API.
+for router in api_routers:
+    app.include_router(router, include_in_schema=False)

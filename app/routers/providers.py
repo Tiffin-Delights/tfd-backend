@@ -202,7 +202,7 @@ def create_provider(
 ):
     raise HTTPException(
         status_code=status.HTTP_410_GONE,
-        detail="Deprecated endpoint. Provider profiles are created during provider registration via /auth/register.",
+        detail="Deprecated endpoint. Provider profiles are created during provider registration via /api/v1/auth/register.",
     )
 
 

@@ -25,17 +25,17 @@
 
 ## 2) Core API Contracts
 
-- `POST /auth/register`
-- `POST /auth/login`
-- `GET /users/profile`
-- `POST /providers/create`
-- `GET /providers`
-- `POST /menu/upload`
-- `GET /menu/provider/{provider_id}`
-- `POST /orders/create`
-- `POST /subscriptions/manage`
-- `POST /payments/verify`
-- `POST /feedback/submit`
+- `POST /api/v1/auth/register`
+- `POST /api/v1/auth/login`
+- `GET /api/v1/users/profile`
+- `POST /api/v1/providers/create`
+- `GET /api/v1/providers`
+- `POST /api/v1/menu/upload`
+- `GET /api/v1/menu/provider/{provider_id}`
+- `POST /api/v1/orders/create`
+- `POST /api/v1/subscriptions/manage`
+- `POST /api/v1/payments/verify`
+- `POST /api/v1/feedback/submit`
 
 ## 3) Schema Summary
 
