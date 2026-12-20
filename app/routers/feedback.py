@@ -1,13 +1,13 @@
 from decimal import Decimal, ROUND_HALF_UP
 
-from sqlalchemy import func
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.deps import get_current_user, require_roles
-from app.models import Feedback, Order, Provider, Subscription, User, UserRole
-from app.schemas import FeedbackDetailResponse, FeedbackResponse, FeedbackSubmitRequest
+from app.deps import require_roles
+from app.models import Feedback, Order, PaymentStatus, Provider, Subscription, User, UserRole
+from app.schemas import FeedbackDetailResponse, FeedbackPublicResponse, FeedbackResponse, FeedbackSubmitRequest
 
 
 router = APIRouter(prefix="/feedback", tags=["Feedback"])
@@ -26,9 +26,6 @@ def _resolve_provider(
         ):
             raise HTTPException(status_code=403, detail="Access denied for this provider")
         return provider
-
-    if current_user.role == UserRole.customer:
-        raise HTTPException(status_code=400, detail="provider_id is required")
 
     provider = (
         db.query(Provider)
@@ -50,11 +47,12 @@ def submit_feedback(
     if not provider:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    has_order = (
+    has_paid_order = (
         db.query(Order)
         .filter(
             Order.user_id == current_user.user_id,
             Order.provider_id == payload.provider_id,
+            Order.payment_status == PaymentStatus.paid,
         )
         .first()
     )
@@ -68,10 +66,10 @@ def submit_feedback(
         .first()
     )
 
-    if not has_order and not has_subscription:
+    if not has_paid_order and not has_subscription:
         raise HTTPException(
             status_code=400,
-            detail="Please subscribe before submitting feedback for this mess",
+            detail="Please complete a subscription before submitting feedback for this mess",
         )
 
     feedback = (
@@ -96,8 +94,7 @@ def submit_feedback(
         )
         db.add(feedback)
 
-    db.commit()
-    db.refresh(feedback)
+    db.flush()
 
     avg_rating = (
         db.query(func.avg(Feedback.rating))
@@ -107,7 +104,9 @@ def submit_feedback(
     provider.rating = Decimal(str(avg_rating or 0)).quantize(
         Decimal("0.1"), rounding=ROUND_HALF_UP
     )
+    db.add(provider)
     db.commit()
+    db.refresh(feedback)
 
     return feedback
 
@@ -116,7 +115,7 @@ def submit_feedback(
 def list_provider_feedback(
     provider_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(UserRole.provider.value, UserRole.admin.value)),
 ):
     provider = _resolve_provider(db, current_user, provider_id)
 
@@ -142,7 +141,7 @@ def list_provider_feedback(
     ]
 
 
-@router.get("/public/provider", response_model=list[FeedbackDetailResponse])
+@router.get("/public/provider", response_model=list[FeedbackPublicResponse])
 def list_public_provider_feedback(
     provider_id: int = Query(...),
     db: Session = Depends(get_db),
@@ -162,7 +161,6 @@ def list_public_provider_feedback(
     return [
         {
             "feedback_id": fb.feedback_id,
-            "user_id": fb.user_id,
             "provider_id": fb.provider_id,
             "rating": fb.rating,
             "comment": fb.comment,

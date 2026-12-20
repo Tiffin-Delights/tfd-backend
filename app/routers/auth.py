@@ -1,24 +1,33 @@
 from datetime import datetime, timedelta, timezone
+import hmac
 import re
 from secrets import token_urlsafe
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.security import (
+    create_access_token,
+    hash_password,
+    needs_password_rehash,
+    verify_password,
+)
 from app.db import get_db
 from app.models import Provider, User, UserRole
 from app.schemas import (
     LoginRequest,
-    PasswordResetOtpConfirmResponse,
     PasswordResetOtpConfirmRequest,
+    PasswordResetOtpConfirmResponse,
     PasswordResetOtpRequest,
     PasswordResetOtpResponse,
     TokenResponse,
     UserRegisterRequest,
     UserResponse,
 )
+from app.services import get_or_create_wallet
 from app.services_otp import generate_numeric_otp, send_email_otp, send_sms_otp
 
 
@@ -29,10 +38,14 @@ OTP_CHALLENGE_STORE: dict[str, dict] = {}
 LAST_OTP_REQUEST_AT: dict[str, datetime] = {}
 
 
+def _normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
 def _normalize_phone_variants(raw_phone: str) -> tuple[list[str], str]:
     stripped = (raw_phone or "").strip()
     if not stripped:
-        raise HTTPException(status_code=400, detail="Phone is required for phone OTP.")
+        raise HTTPException(status_code=400, detail="Phone is required.")
 
     digits_only = re.sub(r"\D", "", stripped)
     if stripped.startswith("+"):
@@ -90,24 +103,36 @@ def _purge_expired_otp_challenges() -> None:
     for challenge_id in expired:
         OTP_CHALLENGE_STORE.pop(challenge_id, None)
 
+    resend_cutoff = now - timedelta(seconds=max(settings.otp_resend_after_seconds, 60))
+    stale_rate_keys = [
+        key
+        for key, requested_at in LAST_OTP_REQUEST_AT.items()
+        if requested_at < resend_cutoff
+    ]
+    for key in stale_rate_keys:
+        LAST_OTP_REQUEST_AT.pop(key, None)
+
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def register(payload: UserRegisterRequest, db: Session = Depends(get_db)):
     if payload.role == UserRole.admin:
         raise HTTPException(status_code=403, detail="Admin self-registration is not allowed")
 
-    existing = db.query(User).filter(User.email == payload.email).first()
+    normalized_email = _normalize_email(str(payload.email))
+    phone_variants, normalized_phone = _normalize_phone_variants(payload.phone)
+
+    existing = db.query(User).filter(func.lower(User.email) == normalized_email).first()
     if existing:
         raise HTTPException(status_code=409, detail="Email already registered")
 
-    existing_phone = db.query(User).filter(User.phone == payload.phone).first()
+    existing_phone = db.query(User).filter(User.phone.in_(phone_variants)).first()
     if existing_phone:
         raise HTTPException(status_code=409, detail="Phone already registered")
 
     user = User(
-        name=payload.name,
-        email=payload.email,
-        phone=payload.phone,
+        name=payload.name.strip(),
+        email=normalized_email,
+        phone=normalized_phone,
         password_hash=hash_password(payload.password),
         role=payload.role,
         location=(payload.location or payload.location_text or "")[:120] or None,
@@ -118,7 +143,14 @@ def register(payload: UserRegisterRequest, db: Session = Depends(get_db)):
         delivery_address=payload.delivery_address,
     )
     db.add(user)
-    db.flush()
+
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Email or phone already registered") from exc
+
+    get_or_create_wallet(db, user)
 
     if payload.role == UserRole.provider:
         if (
@@ -136,13 +168,17 @@ def register(payload: UserRegisterRequest, db: Session = Depends(get_db)):
                 detail="Provider registration requires food category, service location, and delivery radius",
             )
 
+        provider_contact = normalized_phone
+        if payload.contact:
+            _, provider_contact = _normalize_phone_variants(payload.contact)
+
         provider_profile = Provider(
             owner_user_id=user.user_id,
-            owner_name=payload.name,
-            mess_name=payload.mess_name,
+            owner_name=payload.name.strip(),
+            mess_name=payload.mess_name.strip(),
             provider_food_category=payload.provider_food_category,
-            city=payload.city,
-            contact=payload.contact or payload.phone,
+            city=payload.city.strip(),
+            contact=provider_contact,
             service_address_text=payload.service_address_text,
             service_place_id=payload.service_place_id,
             service_latitude=payload.service_latitude,
@@ -151,23 +187,37 @@ def register(payload: UserRegisterRequest, db: Session = Depends(get_db)):
         )
         db.add(provider_profile)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Email or phone already registered") from exc
+
     db.refresh(user)
     return user
 
 
 @router.post("/login", response_model=TokenResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
-
-    user = db.query(User).filter(User.email == payload.email).first()
+    normalized_email = _normalize_email(str(payload.email))
+    user = db.query(User).filter(func.lower(User.email) == normalized_email).first()
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
 
+    if needs_password_rehash(user.password_hash):
+        user.password_hash = hash_password(payload.password)
+        db.add(user)
+        db.commit()
+        db.refresh(user)
 
-    token = create_access_token(subject=str(user.user_id), role=user.role.value)
+    token = create_access_token(
+        subject=str(user.user_id),
+        role=user.role.value,
+        token_version=user.token_version,
+    )
     return TokenResponse(access_token=token, user=user)
 
 
@@ -179,27 +229,15 @@ def request_password_reset_otp(payload: PasswordResetOtpRequest, db: Session = D
     if payload.channel == "email":
         if not payload.email:
             raise HTTPException(status_code=400, detail="Email is required for email OTP.")
-        lookup_key = f"email:{payload.email.strip().lower()}"
-        user = db.query(User).filter(User.email == payload.email.strip().lower()).first()
+        normalized_email = _normalize_email(str(payload.email))
+        lookup_key = f"email:{normalized_email}"
+        user = db.query(User).filter(func.lower(User.email) == normalized_email).first()
         sms_target = None
     else:
         variants, normalized_phone = _normalize_phone_variants(payload.phone or "")
         lookup_key = f"phone:{normalized_phone}"
-        user = (
-            db.query(User)
-            .filter(User.phone.in_(variants))
-            .first()
-        )
+        user = db.query(User).filter(User.phone.in_(variants)).first()
         sms_target = normalized_phone
-
-    if not user:
-        raise HTTPException(status_code=404, detail="No account found for the selected channel.")
-
-    if payload.channel == "email" and not user.email:
-        raise HTTPException(status_code=400, detail="Selected account does not have an email configured.")
-
-    if payload.channel == "phone" and not user.phone:
-        raise HTTPException(status_code=400, detail="Selected account does not have a phone configured.")
 
     last_requested_at = LAST_OTP_REQUEST_AT.get(lookup_key)
     if last_requested_at:
@@ -209,6 +247,15 @@ def request_password_reset_otp(payload: PasswordResetOtpRequest, db: Session = D
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Please wait {settings.otp_resend_after_seconds - elapsed_seconds} seconds before requesting a new OTP.",
             )
+
+    if not user:
+        raise HTTPException(status_code=404, detail="No account found for the selected channel.")
+
+    if payload.channel == "email" and not user.email:
+        raise HTTPException(status_code=400, detail="Selected account does not have an email configured.")
+
+    if payload.channel == "phone" and not user.phone:
+        raise HTTPException(status_code=400, detail="Selected account does not have a phone configured.")
 
     otp_code = generate_numeric_otp()
     expires_at = now + timedelta(minutes=settings.otp_expiry_minutes)
@@ -234,7 +281,6 @@ def request_password_reset_otp(payload: PasswordResetOtpRequest, db: Session = D
         "expires_in_minutes": settings.otp_expiry_minutes,
         "resend_after_seconds": settings.otp_resend_after_seconds,
         "account_email_hint": _mask_email(user.email),
-        "account_login_email": user.email if payload.channel == "phone" else None,
     }
 
 
@@ -250,7 +296,8 @@ def confirm_password_reset_otp(payload: PasswordResetOtpConfirmRequest, db: Sess
         OTP_CHALLENGE_STORE.pop(payload.challenge_id, None)
         raise HTTPException(status_code=400, detail="Maximum OTP attempts exceeded. Request a new OTP.")
 
-    if str(payload.otp).strip() != challenge["otp_code"]:
+    submitted_otp = str(payload.otp).strip()
+    if not hmac.compare_digest(submitted_otp, challenge["otp_code"]):
         challenge["attempts"] += 1
         remaining = max(settings.otp_max_attempts - challenge["attempts"], 0)
         raise HTTPException(status_code=400, detail=f"Invalid OTP. Attempts left: {remaining}.")
@@ -261,6 +308,7 @@ def confirm_password_reset_otp(payload: PasswordResetOtpConfirmRequest, db: Sess
         raise HTTPException(status_code=404, detail="User not found")
 
     user.password_hash = hash_password(payload.new_password)
+    user.token_version += 1
     db.add(user)
     db.commit()
 

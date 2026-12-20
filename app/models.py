@@ -3,6 +3,7 @@ from decimal import Decimal
 from enum import Enum
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -10,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    JSON,
     Numeric,
     String,
     Text,
@@ -79,6 +81,7 @@ class SubscriptionStatus(str, Enum):
 
 class SubscriptionMealStatus(str, Enum):
     scheduled = "scheduled"
+    paused = "paused"
     cancelled = "cancelled"
     consumed = "consumed"
 
@@ -96,6 +99,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     phone: Mapped[str | None] = mapped_column(String(20), unique=True, nullable=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
     role: Mapped[UserRole] = mapped_column(SqlEnum(UserRole), nullable=False, index=True)
     location: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
     location_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -161,8 +165,10 @@ class MenuItem(Base):
     )
     day: Mapped[DayOfWeek] = mapped_column(SqlEnum(DayOfWeek), nullable=False)
     meal_type: Mapped[MealType] = mapped_column(SqlEnum(MealType), nullable=False)
-    dishes: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
-    dish_items: Mapped[list[dict[str, str]]] = mapped_column(JSONB, nullable=False, default=list)
+    dishes: Mapped[list[str]] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=False)
+    dish_items: Mapped[list[dict[str, str]]] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=list
+    )
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -338,6 +344,14 @@ class SubscriptionMeal(Base):
         server_default=SubscriptionMealStatus.scheduled.value,
         index=True,
     )
+    delivery_status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default="scheduled",
+        default="scheduled",
+        index=True,
+    )
+    delivery_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cutoff_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -372,6 +386,65 @@ class ProviderPhoto(Base):
     )
 
     provider: Mapped[Provider] = relationship(back_populates="photos")
+
+
+class SubscriptionPause(Base):
+    __tablename__ = "subscription_pauses"
+
+    pause_id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    subscription_id: Mapped[int] = mapped_column(
+        ForeignKey("subscriptions.subscription_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    pause_start: Mapped[date] = mapped_column(Date, nullable=False)
+    pause_end: Mapped[date | None] = mapped_column(Date, nullable=True)
+    paused_meals_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    resumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class FavoriteProvider(Base):
+    __tablename__ = "favorite_providers"
+
+    favorite_id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider_id: Mapped[int] = mapped_column(
+        ForeignKey("providers.provider_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("idx_favorite_user_provider", "user_id", "provider_id", unique=True),
+    )
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    notification_id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False, server_default="system", default="system")
+    is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("idx_notifications_user_read_created", "user_id", "is_read", "created_at"),
+    )
 
 
 Index("idx_orders_user_provider", Order.user_id, Order.provider_id)

@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -7,13 +8,18 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.config import settings
-from app.routers import auth, feedback, menu, orders, payments, providers, subscriptions, users
+from app.core.config import INSECURE_DEFAULT_SECRETS, settings
+from app.routers import auth, feedback, menu, notifications, orders, payments, providers, subscriptions, users
 from app.db import engine, init_db
+
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    if settings.secret_key in INSECURE_DEFAULT_SECRETS:
+        logger.warning("Using default SECRET_KEY; override it via .env before deploying.")
     init_db()
     yield
 
@@ -57,6 +63,7 @@ api_routers = [
     subscriptions.router,
     payments.router,
     feedback.router,
+    notifications.router,
 ]
 
 for router in api_routers:

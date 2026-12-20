@@ -128,7 +128,7 @@ def _build_password_reset_html(otp: str) -> str:
 
 
 def generate_numeric_otp() -> str:
-    if settings.otp_code_length <= 0:
+    if not (4 <= settings.otp_code_length <= 8):
         raise HTTPException(status_code=500, detail="Invalid OTP configuration")
 
     max_value = 10 ** settings.otp_code_length
@@ -167,11 +167,17 @@ def send_email_otp(email: str, otp: str) -> None:
             disposition="inline",
         )
 
-    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
-        if settings.smtp_use_tls:
-            server.starttls()
-        server.login(settings.smtp_username, settings.smtp_password)
-        server.send_message(message)
+    try:
+        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
+            if settings.smtp_use_tls:
+                server.starttls()
+            server.login(settings.smtp_username, settings.smtp_password)
+            server.send_message(message)
+    except (smtplib.SMTPException, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to deliver email OTP.",
+        ) from exc
 
 
 def send_sms_otp(phone: str, otp: str) -> None:
@@ -195,33 +201,28 @@ def send_sms_otp(phone: str, otp: str) -> None:
     basic_auth = f"Basic {encoded_auth}"
 
     endpoint = f"/2010-04-01/Accounts/{settings.twilio_account_sid}/Messages.json"
-    connection.request(
-        "POST",
-        endpoint,
-        body=body,
-        headers={
-            "Authorization": basic_auth,
-            "Content-Type": "application/x-www-form-urlencoded",
-        },
-    )
-    response = connection.getresponse()
-    raw_response = response.read().decode("utf-8", errors="ignore")
-    connection.close()
-
-    if response.status < 200 or response.status >= 300:
-        detail = "Failed to deliver SMS OTP."
-        if raw_response:
-            try:
-                parsed = json.loads(raw_response)
-                twilio_message = parsed.get("message")
-                twilio_code = parsed.get("code")
-                if twilio_message and twilio_code:
-                    detail = f"Failed to deliver SMS OTP (Twilio {twilio_code}: {twilio_message})"
-                elif twilio_message:
-                    detail = f"Failed to deliver SMS OTP ({twilio_message})"
-            except json.JSONDecodeError:
-                pass
+    try:
+        connection.request(
+            "POST",
+            endpoint,
+            body=body,
+            headers={
+                "Authorization": basic_auth,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        response = connection.getresponse()
+        response.read()
+    except OSError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=detail,
+            detail="Failed to deliver SMS OTP.",
+        ) from exc
+    finally:
+        connection.close()
+
+    if response.status < 200 or response.status >= 300:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to deliver SMS OTP.",
         )
