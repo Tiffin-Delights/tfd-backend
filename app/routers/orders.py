@@ -3,8 +3,9 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.deps import require_roles
-from app.models import Order, PaymentStatus, Provider, User, UserRole
+from app.models import Order, PaymentStatus, Provider, SubscriptionPlan, User, UserRole
 from app.schemas import OrderCreateRequest, OrderDetailResponse, OrderResponse
+from app.services import get_plan_price, quantize_money, today_local
 
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
@@ -43,15 +44,38 @@ def create_order(
     if not provider:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    # Subscription-only enforcement: reject one-time orders
     if payload.order_type.value != "subscription":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="One-time orders are not supported. Please use /subscriptions/manage to create a subscription.",
+            detail="One-time orders are not supported. Please use /subscriptions/checkout to create a subscription.",
         )
 
     if payload.end_date is None:
         raise HTTPException(status_code=400, detail="end_date is required for subscription")
+
+    if payload.start_date < today_local():
+        raise HTTPException(status_code=400, detail="Order start_date cannot be in the past.")
+
+    if payload.end_date < payload.start_date:
+        raise HTTPException(status_code=400, detail="end_date must be on or after start_date.")
+
+    total_days = (payload.end_date - payload.start_date).days + 1
+    if total_days not in (7, 30):
+        raise HTTPException(
+            status_code=400,
+            detail="Subscription duration must be 7 days (weekly) or 30 days (monthly).",
+        )
+
+    plan_type = SubscriptionPlan.weekly if total_days == 7 else SubscriptionPlan.monthly
+    expected_amount = get_plan_price(provider, plan_type)
+    if expected_amount <= 0:
+        raise HTTPException(status_code=400, detail="Provider pricing is not configured.")
+
+    if quantize_money(payload.total_amount) != expected_amount:
+        raise HTTPException(
+            status_code=400,
+            detail="total_amount does not match provider plan pricing.",
+        )
 
     order = Order(
         user_id=current_user.user_id,
@@ -60,7 +84,7 @@ def create_order(
         payment_status=PaymentStatus.pending,
         start_date=payload.start_date,
         end_date=payload.end_date,
-        total_amount=payload.total_amount,
+        total_amount=expected_amount,
     )
     db.add(order)
     db.commit()

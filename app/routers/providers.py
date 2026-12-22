@@ -2,23 +2,28 @@ from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import math
 from pathlib import Path
+from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.db import get_db
 from app.deps import get_current_user, require_roles
 from app.models import (
+    DayOfWeek,
+    FavoriteProvider,
     Feedback,
     MenuItem,
     Order,
     Provider,
     ProviderFoodCategory,
     ProviderPhoto,
+    Subscription,
     SubscriptionMeal,
     SubscriptionMealStatus,
-    Subscription,
     SubscriptionStatus,
     User,
     UserRole,
@@ -26,6 +31,11 @@ from app.models import (
     WalletTransactionType,
 )
 from app.schemas import (
+    DispatchBulkUpdateRequest,
+    DispatchBulkUpdateResponse,
+    DispatchMealItemResponse,
+    DispatchStatusUpdateRequest,
+    FavoriteResponse,
     ProviderCreateRequest,
     ProviderDashboardResponse,
     ProviderInsightsResponse,
@@ -36,15 +46,52 @@ from app.schemas import (
     ProviderResponse,
 )
 from app.services import (
+    create_notification,
     next_display_order,
+    now_utc,
     provider_photo_folder,
     provider_photo_local_path,
     provider_photo_storage_path,
     provider_photo_url,
+    today_local,
 )
 
 
 router = APIRouter(prefix="/providers", tags=["Providers"])
+
+ALLOWED_IMAGE_TYPES: dict[str, set[str]] = {
+    ".jpg": {"image/jpeg", "image/jpg"},
+    ".jpeg": {"image/jpeg", "image/jpg"},
+    ".png": {"image/png"},
+    ".webp": {"image/webp"},
+}
+
+DISPATCH_ORDER = {
+    "scheduled": 0,
+    "preparing": 1,
+    "out_for_delivery": 2,
+    "delivered": 3,
+}
+
+WEEKDAY_TO_DAY_OF_WEEK = [
+    DayOfWeek.monday,
+    DayOfWeek.tuesday,
+    DayOfWeek.wednesday,
+    DayOfWeek.thursday,
+    DayOfWeek.friday,
+    DayOfWeek.saturday,
+    DayOfWeek.sunday,
+]
+
+
+def _detect_image_format(content: bytes) -> str | None:
+    if len(content) >= 3 and content[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if len(content) >= 8 and content[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "webp"
+    return None
 
 
 def _format_rating(value: Decimal | float | None) -> Decimal:
@@ -60,7 +107,7 @@ def _to_decimal(value: float | Decimal | None, digits: str = "0.01") -> Decimal 
 
 
 def _provider_insights_range(range_key: str) -> tuple[date, date]:
-    today = date.today()
+    today = today_local()
 
     if range_key == "this_week":
         return today - timedelta(days=today.weekday()), today
@@ -98,6 +145,8 @@ def _serialize_provider(
     rating_value: Decimal | float | None,
     customer_latitude: Decimal | None = None,
     customer_longitude: Decimal | None = None,
+    review_count: int = 0,
+    is_favorite: bool = False,
 ) -> ProviderResponse:
     distance = _distance_km(
         provider.service_latitude,
@@ -118,14 +167,40 @@ def _serialize_provider(
         service_longitude=provider.service_longitude,
         service_radius_km=provider.service_radius_km,
         rating=_format_rating(rating_value),
+        review_count=int(review_count or 0),
         weekly_price=provider.weekly_price,
         monthly_price=provider.monthly_price,
         distance_km=distance,
+        is_favorite=is_favorite,
         photo_urls=[
             provider_photo_url(photo.file_path)
             for photo in sorted(provider.photos, key=lambda item: (item.display_order, item.photo_id))
         ],
     )
+
+
+def _resolve_provider_for_user(
+    db: Session,
+    current_user: User,
+    provider_id: int | None = None,
+    with_photos: bool = False,
+) -> Provider:
+    query = db.query(Provider)
+    if with_photos:
+        query = query.options(selectinload(Provider.photos))
+
+    if provider_id is not None:
+        provider = query.filter(Provider.provider_id == provider_id).first()
+        if not provider:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        if current_user.role == UserRole.provider and provider.owner_user_id != current_user.user_id:
+            raise HTTPException(status_code=403, detail="Not authorized for this provider")
+        return provider
+
+    provider = query.filter(Provider.owner_user_id == current_user.user_id).first()
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider profile not found")
+    return provider
 
 
 @router.get("/public/top", response_model=list[ProviderResponse])
@@ -138,26 +213,28 @@ def list_public_top_providers(
         db.query(
             Feedback.provider_id.label("provider_id"),
             func.avg(Feedback.rating).label("avg_rating"),
+            func.count(Feedback.feedback_id).label("review_count"),
         )
         .group_by(Feedback.provider_id)
         .subquery()
     )
 
     computed_rating = func.coalesce(ratings_subquery.c.avg_rating, 0)
+    review_count_col = func.coalesce(ratings_subquery.c.review_count, 0)
     results = (
-        db.query(Provider, computed_rating.label("computed_rating"))
+        db.query(Provider, computed_rating.label("computed_rating"), review_count_col.label("review_count"))
         .options(selectinload(Provider.menu_items), selectinload(Provider.photos))
         .outerjoin(ratings_subquery, Provider.provider_id == ratings_subquery.c.provider_id)
-        .order_by(computed_rating.desc(), Provider.provider_id.desc())
+        .order_by(computed_rating.desc(), review_count_col.desc(), Provider.provider_id.desc())
         .all()
     )
 
     providers: list[ProviderResponse] = []
-    for provider, rating_value in results:
+    for provider, rating_value, rev_count in results:
         if diet_mode == "veg" and provider.provider_food_category != ProviderFoodCategory.pure_veg:
             continue
 
-        providers.append(_serialize_provider(provider, rating_value))
+        providers.append(_serialize_provider(provider, rating_value, review_count=rev_count))
         if len(providers) >= limit:
             break
 
@@ -173,14 +250,16 @@ def get_public_provider(
         db.query(
             Feedback.provider_id.label("provider_id"),
             func.avg(Feedback.rating).label("avg_rating"),
+            func.count(Feedback.feedback_id).label("review_count"),
         )
         .group_by(Feedback.provider_id)
         .subquery()
     )
 
     computed_rating = func.coalesce(ratings_subquery.c.avg_rating, 0)
+    review_count_col = func.coalesce(ratings_subquery.c.review_count, 0)
     result = (
-        db.query(Provider, computed_rating.label("computed_rating"))
+        db.query(Provider, computed_rating.label("computed_rating"), review_count_col.label("review_count"))
         .options(selectinload(Provider.menu_items), selectinload(Provider.photos))
         .outerjoin(ratings_subquery, Provider.provider_id == ratings_subquery.c.provider_id)
         .filter(Provider.provider_id == provider_id)
@@ -190,8 +269,8 @@ def get_public_provider(
     if not result:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    provider, rating_value = result
-    return _serialize_provider(provider, rating_value)
+    provider, rating_value, rev_count = result
+    return _serialize_provider(provider, rating_value, review_count=rev_count)
 
 
 @router.post("/create", response_model=ProviderResponse, status_code=status.HTTP_201_CREATED)
@@ -212,22 +291,41 @@ def list_providers(
     diet_mode: str | None = Query(default=None, pattern="^(veg|nonveg)$"),
     customer_latitude: Decimal | None = Query(default=None, ge=-90, le=90),
     customer_longitude: Decimal | None = Query(default=None, ge=-180, le=180),
+    max_weekly_price: Decimal | None = Query(default=None, gt=0),
+    min_rating: Decimal | None = Query(default=None, ge=0, le=5),
+    sort_by: Literal["rating", "distance", "price_asc"] = Query(default="rating"),
+    favorites_only: bool = Query(default=False),
     db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
 ):
+    if (customer_latitude is None) != (customer_longitude is None):
+        raise HTTPException(
+            status_code=400,
+            detail="Both customer_latitude and customer_longitude must be provided together.",
+        )
+
+    favorite_ids = {
+        row[0]
+        for row in db.query(FavoriteProvider.provider_id)
+        .filter(FavoriteProvider.user_id == current_user.user_id)
+        .all()
+    }
+
     ratings_subquery = (
         db.query(
             Feedback.provider_id.label("provider_id"),
             func.avg(Feedback.rating).label("avg_rating"),
+            func.count(Feedback.feedback_id).label("review_count"),
         )
         .group_by(Feedback.provider_id)
         .subquery()
     )
 
     computed_rating = func.coalesce(ratings_subquery.c.avg_rating, 0)
+    review_count_col = func.coalesce(ratings_subquery.c.review_count, 0)
 
     query = (
-        db.query(Provider, computed_rating.label("computed_rating"))
+        db.query(Provider, computed_rating.label("computed_rating"), review_count_col.label("review_count"))
         .options(selectinload(Provider.photos))
         .outerjoin(ratings_subquery, Provider.provider_id == ratings_subquery.c.provider_id)
     )
@@ -235,14 +333,20 @@ def list_providers(
         query = query.filter(Provider.city.ilike(f"%{city}%"))
     if diet_mode == "veg":
         query = query.filter(Provider.provider_food_category == ProviderFoodCategory.pure_veg)
+    if max_weekly_price is not None:
+        query = query.filter(Provider.weekly_price > 0, Provider.weekly_price <= max_weekly_price)
+    if min_rating is not None:
+        query = query.filter(computed_rating >= min_rating)
 
-    results = query.order_by(computed_rating.desc(), Provider.provider_id.desc()).all()
+    results = query.all()
 
     providers: list[ProviderResponse] = []
-    for provider, rating_value in results:
-        if customer_latitude is not None or customer_longitude is not None:
-            if customer_latitude is None or customer_longitude is None:
-                continue
+    for provider, rating_value, rev_count in results:
+        is_fav = provider.provider_id in favorite_ids
+        if favorites_only and not is_fav:
+            continue
+
+        if customer_latitude is not None and customer_longitude is not None:
             distance = _distance_km(
                 provider.service_latitude,
                 provider.service_longitude,
@@ -258,25 +362,314 @@ def list_providers(
                 rating_value,
                 customer_latitude=customer_latitude,
                 customer_longitude=customer_longitude,
+                review_count=rev_count,
+                is_favorite=is_fav,
             )
         )
+
+    if sort_by == "distance":
+        providers.sort(
+            key=lambda p: (
+                p.distance_km is None,
+                float(p.distance_km) if p.distance_km is not None else float("inf"),
+                -float(p.rating),
+                -p.review_count,
+            )
+        )
+    elif sort_by == "price_asc":
+        providers.sort(
+            key=lambda p: (
+                p.weekly_price <= 0,
+                float(p.weekly_price) if p.weekly_price > 0 else float("inf"),
+                -float(p.rating),
+                -p.review_count,
+            )
+        )
+    else:
+        providers.sort(
+            key=lambda p: (
+                -float(p.rating),
+                -p.review_count,
+                -p.provider_id,
+            )
+        )
+
     return providers
+
+
+@router.post("/{provider_id}/favorite", response_model=FavoriteResponse)
+def add_favorite_provider(
+    provider_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.customer.value)),
+):
+    provider = db.get(Provider, provider_id)
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    existing = (
+        db.query(FavoriteProvider)
+        .filter(
+            FavoriteProvider.user_id == current_user.user_id,
+            FavoriteProvider.provider_id == provider_id,
+        )
+        .first()
+    )
+    if not existing:
+        db.add(FavoriteProvider(user_id=current_user.user_id, provider_id=provider_id))
+        db.commit()
+
+    return {"provider_id": provider_id, "is_favorite": True}
+
+
+@router.delete("/{provider_id}/favorite", response_model=FavoriteResponse)
+def remove_favorite_provider(
+    provider_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.customer.value)),
+):
+    (
+        db.query(FavoriteProvider)
+        .filter(
+            FavoriteProvider.user_id == current_user.user_id,
+            FavoriteProvider.provider_id == provider_id,
+        )
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {"provider_id": provider_id, "is_favorite": False}
+
+
+@router.get("/dispatch", response_model=list[DispatchMealItemResponse])
+def get_provider_dispatch(
+    service_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.provider.value)),
+):
+    provider = db.query(Provider).filter(Provider.owner_user_id == current_user.user_id).first()
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider profile not found")
+
+    target_date = service_date or today_local()
+    rows = (
+        db.query(SubscriptionMeal, User)
+        .join(Subscription, SubscriptionMeal.subscription_id == Subscription.subscription_id)
+        .join(User, SubscriptionMeal.user_id == User.user_id)
+        .filter(
+            SubscriptionMeal.provider_id == provider.provider_id,
+            SubscriptionMeal.service_date == target_date,
+            SubscriptionMeal.status != SubscriptionMealStatus.paused,
+            Subscription.status != SubscriptionStatus.cancelled,
+        )
+        .order_by(SubscriptionMeal.meal_type.asc(), User.name.asc())
+        .all()
+    )
+
+    day_enum = WEEKDAY_TO_DAY_OF_WEEK[target_date.weekday()]
+    menu_rows = (
+        db.query(MenuItem)
+        .filter(MenuItem.provider_id == provider.provider_id, MenuItem.day == day_enum)
+        .all()
+    )
+    dishes_by_meal = {item.meal_type.value: list(item.dishes or []) for item in menu_rows}
+
+    return [
+        {
+            "subscription_meal_id": meal.subscription_meal_id,
+            "subscription_id": meal.subscription_id,
+            "user_id": user.user_id,
+            "customer_name": user.name,
+            "customer_phone": user.phone,
+            "delivery_address": user.delivery_address or user.location_text or user.location,
+            "service_date": meal.service_date,
+            "meal_type": meal.meal_type,
+            "status": meal.status,
+            "delivery_status": meal.delivery_status,
+            "delivery_updated_at": meal.delivery_updated_at,
+            "dishes": dishes_by_meal.get(meal.meal_type.value, []),
+        }
+        for meal, user in rows
+    ]
+
+
+def _apply_dispatch_transition(
+    db: Session,
+    meal: SubscriptionMeal,
+    next_status: str,
+    provider_name: str,
+    current_time,
+    notified_customers: dict[int, list[str]],
+) -> None:
+    if meal.status in (SubscriptionMealStatus.cancelled, SubscriptionMealStatus.paused):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot update dispatch status for {meal.status.value} meal #{meal.subscription_meal_id}.",
+        )
+
+    current_rank = DISPATCH_ORDER.get(meal.delivery_status, 0)
+    next_rank = DISPATCH_ORDER[next_status]
+    if next_rank < current_rank:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot move meal #{meal.subscription_meal_id} backward from {meal.delivery_status} to {next_status}.",
+        )
+
+    if next_rank == current_rank:
+        return
+
+    meal.delivery_status = next_status
+    meal.delivery_updated_at = current_time
+    if next_status == "delivered":
+        meal.status = SubscriptionMealStatus.consumed
+    db.add(meal)
+
+    if next_status in ("out_for_delivery", "delivered"):
+        notified_customers.setdefault(meal.user_id, []).append(
+            f"{meal.meal_type.value} ({meal.service_date.isoformat()})"
+        )
+
+
+@router.patch("/dispatch/bulk", response_model=DispatchBulkUpdateResponse)
+def bulk_update_dispatch_status(
+    payload: DispatchBulkUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.provider.value)),
+):
+    provider = db.query(Provider).filter(Provider.owner_user_id == current_user.user_id).first()
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider profile not found")
+
+    query = (
+        db.query(SubscriptionMeal)
+        .join(Subscription, SubscriptionMeal.subscription_id == Subscription.subscription_id)
+        .filter(
+            SubscriptionMeal.provider_id == provider.provider_id,
+            SubscriptionMeal.status == SubscriptionMealStatus.scheduled,
+            Subscription.status == SubscriptionStatus.active,
+        )
+    )
+    if payload.subscription_meal_ids:
+        query = query.filter(SubscriptionMeal.subscription_meal_id.in_(payload.subscription_meal_ids))
+    else:
+        target_date = payload.service_date or today_local()
+        query = query.filter(SubscriptionMeal.service_date == target_date)
+        if payload.meal_type is not None:
+            query = query.filter(SubscriptionMeal.meal_type == payload.meal_type)
+
+    meals = query.with_for_update().all()
+    if not meals:
+        raise HTTPException(status_code=404, detail="No eligible meals found for dispatch update.")
+
+    current_time = now_utc()
+    notified_customers: dict[int, list[str]] = {}
+    updated_count = 0
+    for meal in meals:
+        prev_status = meal.delivery_status
+        _apply_dispatch_transition(
+            db,
+            meal,
+            payload.delivery_status,
+            provider.mess_name,
+            current_time,
+            notified_customers,
+        )
+        if meal.delivery_status != prev_status:
+            updated_count += 1
+
+    status_label = "Out for Delivery" if payload.delivery_status == "out_for_delivery" else "Delivered"
+    for customer_id, meal_labels in notified_customers.items():
+        create_notification(
+            db,
+            user_id=customer_id,
+            title=f"Meal {status_label}",
+            message=f"{provider.mess_name} marked {', '.join(meal_labels)} as {status_label.lower()}.",
+            category="delivery",
+        )
+
+    db.commit()
+    return {"updated_count": updated_count, "delivery_status": payload.delivery_status}
+
+
+@router.patch("/dispatch/{meal_id}", response_model=DispatchMealItemResponse)
+def update_dispatch_status(
+    meal_id: int,
+    payload: DispatchStatusUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.provider.value)),
+):
+    provider = db.query(Provider).filter(Provider.owner_user_id == current_user.user_id).first()
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider profile not found")
+
+    meal = (
+        db.query(SubscriptionMeal)
+        .filter(
+            SubscriptionMeal.subscription_meal_id == meal_id,
+            SubscriptionMeal.provider_id == provider.provider_id,
+        )
+        .with_for_update()
+        .first()
+    )
+    if not meal:
+        raise HTTPException(status_code=404, detail="Scheduled meal not found")
+
+    current_time = now_utc()
+    notified_customers: dict[int, list[str]] = {}
+    _apply_dispatch_transition(
+        db,
+        meal,
+        payload.delivery_status,
+        provider.mess_name,
+        current_time,
+        notified_customers,
+    )
+
+    status_label = "Out for Delivery" if payload.delivery_status == "out_for_delivery" else "Delivered"
+    for customer_id, meal_labels in notified_customers.items():
+        create_notification(
+            db,
+            user_id=customer_id,
+            title=f"Meal {status_label}",
+            message=f"{provider.mess_name} marked {', '.join(meal_labels)} as {status_label.lower()}.",
+            category="delivery",
+        )
+
+    db.commit()
+    db.refresh(meal)
+    customer = db.get(User, meal.user_id)
+    day_enum = WEEKDAY_TO_DAY_OF_WEEK[meal.service_date.weekday()]
+    menu_item = (
+        db.query(MenuItem)
+        .filter(
+            MenuItem.provider_id == provider.provider_id,
+            MenuItem.day == day_enum,
+            MenuItem.meal_type == meal.meal_type,
+        )
+        .first()
+    )
+    return {
+        "subscription_meal_id": meal.subscription_meal_id,
+        "subscription_id": meal.subscription_id,
+        "user_id": meal.user_id,
+        "customer_name": customer.name if customer else "Customer",
+        "customer_phone": customer.phone if customer else None,
+        "delivery_address": (customer.delivery_address or customer.location_text or customer.location) if customer else None,
+        "service_date": meal.service_date,
+        "meal_type": meal.meal_type,
+        "status": meal.status,
+        "delivery_status": meal.delivery_status,
+        "delivery_updated_at": meal.delivery_updated_at,
+        "dishes": list(menu_item.dishes or []) if menu_item else [],
+    }
 
 
 @router.get("/profile", response_model=ProviderDashboardResponse)
 def get_provider_profile(
+    provider_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(UserRole.provider.value, UserRole.admin.value)),
 ):
-    provider = (
-        db.query(Provider)
-        .options(selectinload(Provider.photos))
-        .filter(Provider.owner_user_id == current_user.user_id)
-        .first()
-    )
-
-    if not provider:
-        raise HTTPException(status_code=404, detail="Provider profile not found")
+    provider = _resolve_provider_for_user(db, current_user, provider_id=provider_id, with_photos=True)
 
     active_subscriptions = db.query(Subscription).filter(
         Subscription.provider_id == provider.provider_id,
@@ -291,11 +684,13 @@ def get_provider_profile(
         .filter(Feedback.provider_id == provider.provider_id)
         .scalar()
     )
+    today = today_local()
     next_service_date = (
         db.query(func.min(SubscriptionMeal.service_date))
         .filter(
             SubscriptionMeal.provider_id == provider.provider_id,
             SubscriptionMeal.status == SubscriptionMealStatus.scheduled,
+            SubscriptionMeal.service_date >= today,
         )
         .scalar()
     )
@@ -414,6 +809,7 @@ def get_provider_insights(
         db.query(func.count(func.distinct(Subscription.user_id)))
         .filter(
             Subscription.provider_id == provider.provider_id,
+            Subscription.status == SubscriptionStatus.active,
             Subscription.start_date <= end_date,
             Subscription.end_date >= start_date,
         )
@@ -447,13 +843,16 @@ def get_provider_insights(
             new_customers_by_day[first_created_date] = new_customers_by_day.get(first_created_date, 0) + 1
 
         for index, subscription in enumerate(subscriptions):
+            if subscription.status == SubscriptionStatus.cancelled:
+                continue
             if not (start_date <= subscription.end_date <= end_date):
                 continue
 
             ended_plans_count += 1
             has_future_plan = any(
-                later_subscription.start_date > subscription.end_date
-                for later_subscription in subscriptions[index + 1:]
+                later_subscription.status != SubscriptionStatus.cancelled
+                and later_subscription.start_date > subscription.end_date
+                for later_subscription in subscriptions[index + 1 :]
             )
             if not has_future_plan:
                 not_renewed_users.add(user_id)
@@ -476,17 +875,6 @@ def get_provider_insights(
         func.date(Feedback.created_at) <= end_date,
     ).count()
 
-    orders_by_day_rows = (
-        db.query(func.date(Order.created_at).label("day"), func.count(Order.order_id).label("count"))
-        .filter(
-            Order.provider_id == provider.provider_id,
-            func.date(Order.created_at) >= start_date,
-            func.date(Order.created_at) <= end_date,
-        )
-        .group_by(func.date(Order.created_at))
-        .all()
-    )
-    orders_by_day = {row.day: int(row.count or 0) for row in orders_by_day_rows}
     daily_trend = []
     current_day = start_date
     while current_day <= end_date:
@@ -538,7 +926,13 @@ def update_provider_location(
     db.add(current_user)
     db.commit()
     db.refresh(provider)
-    return _serialize_provider(provider, provider.rating)
+
+    avg_rating = (
+        db.query(func.avg(Feedback.rating))
+        .filter(Feedback.provider_id == provider.provider_id)
+        .scalar()
+    )
+    return _serialize_provider(provider, avg_rating)
 
 
 @router.get("/pricing", response_model=ProviderPricingResponse)
@@ -629,34 +1023,73 @@ def upload_provider_photos(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(UserRole.provider.value)),
 ):
-    provider = db.query(Provider).filter(Provider.owner_user_id == current_user.user_id).first()
+    provider = (
+        db.query(Provider)
+        .filter(Provider.owner_user_id == current_user.user_id)
+        .with_for_update()
+        .first()
+    )
     if not provider:
         raise HTTPException(status_code=404, detail="Provider profile not found")
+
+    if not files:
+        raise HTTPException(status_code=400, detail="Please choose at least one image to upload.")
 
     existing_count = db.query(ProviderPhoto).filter(ProviderPhoto.provider_id == provider.provider_id).count()
     if existing_count + len(files) > 5:
         raise HTTPException(status_code=400, detail="You can upload at most 5 photos.")
 
     target_folder = provider_photo_folder(provider, current_user)
+    base_order = next_display_order(db, provider.provider_id)
     created: list[ProviderPhoto] = []
+    written_paths: list[Path] = []
 
-    for file in files:
-        suffix = Path(file.filename or "photo.jpg").suffix or ".jpg"
-        file_name = f"{provider.provider_id}-{provider.owner_user_id}-{existing_count + len(created)}-{abs(hash(file.filename or 'photo')) % 100000}{suffix}"
-        destination = target_folder / file_name
-        content = file.file.read()
-        destination.write_bytes(content)
+    try:
+        for index, file in enumerate(files):
+            suffix = Path(file.filename or "").suffix.lower()
+            allowed_mimes = ALLOWED_IMAGE_TYPES.get(suffix)
+            content_type = (file.content_type or "").lower()
+            if not allowed_mimes or (content_type and content_type not in allowed_mimes):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Only JPG, PNG, and WEBP images are allowed.",
+                )
 
-        photo = ProviderPhoto(
-            provider_id=provider.provider_id,
-            file_path=provider_photo_storage_path(destination),
-            display_order=next_display_order(db, provider.provider_id) + len(created),
-            is_primary=(existing_count == 0 and len(created) == 0),
-        )
-        db.add(photo)
-        created.append(photo)
+            max_bytes = settings.max_photo_upload_bytes
+            content = file.file.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="Each image must be 5 MB or smaller.",
+                )
+            if not _detect_image_format(content):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or corrupted image file.",
+                )
 
-    db.commit()
+            file_name = f"provider-{provider.provider_id}-{uuid4().hex[:12]}{suffix}"
+            destination = target_folder / file_name
+            destination.write_bytes(content)
+            written_paths.append(destination)
+
+            photo = ProviderPhoto(
+                provider_id=provider.provider_id,
+                file_path=provider_photo_storage_path(destination),
+                display_order=base_order + index,
+                is_primary=(existing_count == 0 and index == 0),
+            )
+            db.add(photo)
+            created.append(photo)
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        for path in written_paths:
+            if path.exists():
+                path.unlink()
+        raise
+
     for photo in created:
         db.refresh(photo)
 
@@ -690,10 +1123,24 @@ def delete_provider_photo(
     if not photo:
         raise HTTPException(status_code=404, detail="Photo not found")
 
+    was_primary = photo.is_primary
     file_path = provider_photo_local_path(photo.file_path)
     if file_path.exists():
         file_path.unlink()
 
     db.delete(photo)
+    db.flush()
+
+    if was_primary:
+        next_photo = (
+            db.query(ProviderPhoto)
+            .filter(ProviderPhoto.provider_id == provider.provider_id)
+            .order_by(ProviderPhoto.display_order.asc(), ProviderPhoto.photo_id.asc())
+            .first()
+        )
+        if next_photo:
+            next_photo.is_primary = True
+            db.add(next_photo)
+
     db.commit()
     return None

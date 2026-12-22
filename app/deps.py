@@ -23,14 +23,16 @@ def get_current_user(
 
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
-        user_id = payload.get("sub")
-        if user_id is None:
+        raw_user_id = payload.get("sub")
+        if raw_user_id is None:
             raise credentials_exception
-    except JWTError as exc:
+        user_id = int(raw_user_id)
+        token_version = int(payload.get("tv", 0))
+    except (JWTError, ValueError, TypeError) as exc:
         raise credentials_exception from exc
 
-    user = db.get(User, int(user_id))
-    if not user:
+    user = db.get(User, user_id)
+    if not user or user.token_version != token_version:
         raise credentials_exception
     return user
 

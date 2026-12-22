@@ -3,8 +3,8 @@ from typing import Any
 
 import bcrypt
 from jose import jwt
-from passlib.exc import UnknownHashError
 from passlib.context import CryptContext
+from passlib.exc import UnknownHashError
 
 from app.core.config import settings
 
@@ -20,7 +20,7 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    if not hashed_password:
+    if not hashed_password or not plain_password:
         return False
 
     if hashed_password.startswith(PBKDF2_SHA256_PREFIX):
@@ -35,20 +35,21 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         except ValueError:
             return False
 
-    return plain_password == hashed_password
+    return False
 
 
 def needs_password_rehash(hashed_password: str) -> bool:
     return not hashed_password.startswith(PBKDF2_SHA256_PREFIX)
 
 
-def create_access_token(subject: str, role: str) -> str:
+def create_access_token(subject: str, role: str, token_version: int = 0) -> str:
     expire = datetime.now(timezone.utc) + timedelta(
         minutes=settings.access_token_expire_minutes
     )
     payload: dict[str, Any] = {
         "sub": subject,
         "role": role,
+        "tv": token_version,
         "exp": expire,
     }
     return jwt.encode(payload, settings.secret_key, algorithm=settings.algorithm)

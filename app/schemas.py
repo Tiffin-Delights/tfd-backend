@@ -77,7 +77,6 @@ class PasswordResetOtpResponse(BaseModel):
     expires_in_minutes: int
     resend_after_seconds: int
     account_email_hint: str | None = None
-    account_login_email: EmailStr | None = None
 
 
 class PasswordResetOtpConfirmRequest(BaseModel):
@@ -134,9 +133,11 @@ class ProviderResponse(BaseModel):
     service_longitude: Decimal | None = None
     service_radius_km: Decimal | None = None
     rating: Decimal
+    review_count: int = 0
     weekly_price: Decimal
     monthly_price: Decimal
     distance_km: Decimal | None = None
+    is_favorite: bool = False
     photo_urls: list[str] = []
 
 
@@ -160,8 +161,8 @@ class ProviderPricingResponse(BaseModel):
 
 
 class ProviderPricingUpdateRequest(BaseModel):
-    weekly_price: Decimal = Field(gt=0)
-    monthly_price: Decimal = Field(gt=0)
+    weekly_price: Decimal = Field(gt=0, le=Decimal("1000000"), decimal_places=2)
+    monthly_price: Decimal = Field(gt=0, le=Decimal("1000000"), decimal_places=2)
 
 
 class UserLocationUpdateRequest(BaseModel):
@@ -215,7 +216,7 @@ class OrderCreateRequest(BaseModel):
     order_type: OrderType
     start_date: date
     end_date: date | None = None
-    total_amount: Decimal = Field(gt=0)
+    total_amount: Decimal = Field(gt=0, le=Decimal("1000000"), decimal_places=2)
 
 
 class OrderResponse(BaseModel):
@@ -304,8 +305,95 @@ class SubscriptionMealResponse(BaseModel):
     meal_type: MealType
     unit_price: Decimal
     status: SubscriptionMealStatus
+    delivery_status: str = "scheduled"
+    delivery_updated_at: datetime | None = None
     cutoff_at: datetime
     cancelled_at: datetime | None = None
+    is_cancellable: bool = False
+    dishes: list[str] = Field(default_factory=list)
+    dish_items: list[MenuDishItem] = Field(default_factory=list)
+
+
+class SubscriptionPauseRequest(BaseModel):
+    pause_start: date
+    pause_end: date | None = None
+    reason: str | None = Field(default=None, max_length=255)
+
+
+class SubscriptionResumeRequest(BaseModel):
+    resume_date: date | None = None
+
+
+class SubscriptionPauseResponse(BaseModel):
+    subscription_id: int
+    status: SubscriptionStatus
+    paused_meals_count: int
+    pause_start: date
+    pause_end: date | None = None
+    end_date: date
+
+
+class SubscriptionResumeResponse(BaseModel):
+    subscription_id: int
+    status: SubscriptionStatus
+    resumed_meals_count: int
+    new_end_date: date
+
+
+DispatchStatusLiteral = Literal["scheduled", "preparing", "out_for_delivery", "delivered"]
+
+
+class DispatchMealItemResponse(BaseModel):
+    subscription_meal_id: int
+    subscription_id: int
+    user_id: int
+    customer_name: str
+    customer_phone: str | None = None
+    delivery_address: str | None = None
+    service_date: date
+    meal_type: MealType
+    status: SubscriptionMealStatus
+    delivery_status: str
+    delivery_updated_at: datetime | None = None
+    dishes: list[str] = Field(default_factory=list)
+
+
+class DispatchStatusUpdateRequest(BaseModel):
+    delivery_status: DispatchStatusLiteral
+
+
+class DispatchBulkUpdateRequest(BaseModel):
+    delivery_status: DispatchStatusLiteral
+    subscription_meal_ids: list[int] | None = None
+    service_date: date | None = None
+    meal_type: MealType | None = None
+
+
+class DispatchBulkUpdateResponse(BaseModel):
+    updated_count: int
+    delivery_status: str
+
+
+class FavoriteResponse(BaseModel):
+    provider_id: int
+    is_favorite: bool
+
+
+class NotificationResponse(BaseModel):
+    class Config:
+        from_attributes = True
+
+    notification_id: int
+    title: str
+    message: str
+    category: str
+    is_read: bool
+    created_at: datetime
+
+
+class NotificationListResponse(BaseModel):
+    unread_count: int
+    items: list[NotificationResponse]
 
 
 class SubscriptionCheckoutRequest(BaseModel):
@@ -358,7 +446,7 @@ class PaymentCreateResponse(BaseModel):
 
 class PaymentVerifyRequest(BaseModel):
     order_id: int
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(ge=Decimal("0"), le=Decimal("1000000"), decimal_places=2)
     status: PaymentStatus
     transaction_id: str = Field(min_length=5, max_length=255)
     payment_gateway: Literal["razorpay", "tfd_direct"] = "razorpay"
@@ -448,4 +536,16 @@ class FeedbackResponse(BaseModel):
 
 
 class FeedbackDetailResponse(FeedbackResponse):
+    customer_name: str | None = None
+
+
+class FeedbackPublicResponse(BaseModel):
+    class Config:
+        from_attributes = True
+
+    feedback_id: int
+    provider_id: int
+    rating: Decimal
+    comment: str | None
+    created_at: datetime
     customer_name: str | None = None

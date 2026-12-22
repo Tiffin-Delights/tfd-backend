@@ -11,7 +11,8 @@ class Base(DeclarativeBase):
 
 database_url = settings.database_url
 url = make_url(database_url)
-engine = create_engine(database_url, pool_pre_ping=True)
+connect_args = {"check_same_thread": False} if url.get_backend_name() == "sqlite" else {}
+engine = create_engine(database_url, pool_pre_ping=True, connect_args=connect_args)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
@@ -58,35 +59,71 @@ def init_db() -> None:
 
     ensure_database_exists()
     Base.metadata.create_all(bind=engine)
-    ensure_feedback_rating_precision()
+    ensure_postgres_schema_updates()
 
 
-def ensure_feedback_rating_precision() -> None:
+def ensure_postgres_schema_updates() -> None:
     if url.get_backend_name() != "postgresql":
         return
 
     with engine.begin() as connection:
         connection.execute(
-            text(
-                """
-                ALTER TABLE feedback
-                ALTER COLUMN rating TYPE NUMERIC(2, 1)
-                USING rating::numeric(2, 1)
-                """
-            )
-        )
-        connection.execute(
-            text("ALTER TABLE feedback DROP CONSTRAINT IF EXISTS chk_feedback_rating_range")
+            text("ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0")
         )
         connection.execute(
             text(
-                """
-                ALTER TABLE feedback
-                ADD CONSTRAINT chk_feedback_rating_range
-                CHECK (rating BETWEEN 1 AND 5 AND mod(rating * 10, 5) = 0)
-                """
+                "ALTER TABLE subscription_meals ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(32) NOT NULL DEFAULT 'scheduled'"
             )
         )
+        connection.execute(
+            text(
+                "ALTER TABLE subscription_meals ADD COLUMN IF NOT EXISTS delivery_updated_at TIMESTAMPTZ"
+            )
+        )
+        connection.execute(
+            text(
+                "UPDATE subscription_meals SET delivery_status = 'delivered' WHERE status = 'consumed' AND delivery_status = 'scheduled'"
+            )
+        )
+
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as autocommit_conn:
+        autocommit_conn.execute(
+            text("ALTER TYPE subscriptionmealstatus ADD VALUE IF NOT EXISTS 'paused'")
+        )
+
+    with engine.begin() as connection:
+
+        rating_info = connection.execute(
+            text(
+                """
+                SELECT data_type, numeric_precision, numeric_scale
+                FROM information_schema.columns
+                WHERE table_name = 'feedback' AND column_name = 'rating'
+                """
+            )
+        ).first()
+        if rating_info and (rating_info[1] != 2 or rating_info[2] != 1):
+            connection.execute(
+                text(
+                    """
+                    ALTER TABLE feedback
+                    ALTER COLUMN rating TYPE NUMERIC(2, 1)
+                    USING rating::numeric(2, 1)
+                    """
+                )
+            )
+            connection.execute(
+                text("ALTER TABLE feedback DROP CONSTRAINT IF EXISTS chk_feedback_rating_range")
+            )
+            connection.execute(
+                text(
+                    """
+                    ALTER TABLE feedback
+                    ADD CONSTRAINT chk_feedback_rating_range
+                    CHECK (rating BETWEEN 1 AND 5 AND mod(rating * 10, 5) = 0)
+                    """
+                )
+            )
 
 
 def get_db():

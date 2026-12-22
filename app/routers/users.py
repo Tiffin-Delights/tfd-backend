@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.security import hash_password, verify_password
 from app.db import get_db
 from app.deps import get_current_user
-from app.models import User
+from app.models import User, WalletTransaction
 from app.schemas import (
     ChangePasswordRequest,
     MessageResponse,
@@ -20,9 +20,10 @@ router = APIRouter(prefix="/users", tags=["Users"])
 
 @router.get("/profile", response_model=UserResponse)
 def profile(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    had_wallet = current_user.wallet is not None
     wallet = get_or_create_wallet(db, current_user)
-    db.commit()
-    db.refresh(current_user)
+    if not had_wallet:
+        db.commit()
     return {
         **UserResponse.model_validate(current_user).model_dump(),
         "wallet_balance": wallet.balance,
@@ -45,10 +46,9 @@ def update_location(
         current_user.delivery_address = payload.delivery_address
 
     db.add(current_user)
-    db.commit()
-    db.refresh(current_user)
     wallet = get_or_create_wallet(db, current_user)
     db.commit()
+    db.refresh(current_user)
     return {
         **UserResponse.model_validate(current_user).model_dump(),
         "wallet_balance": wallet.balance,
@@ -60,9 +60,21 @@ def get_wallet(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    had_wallet = current_user.wallet is not None
     wallet = get_or_create_wallet(db, current_user)
-    transactions = list(reversed(wallet.transactions[-20:])) if wallet.transactions else []
-    db.commit()
+    if not had_wallet:
+        db.commit()
+
+    transactions = (
+        db.query(WalletTransaction)
+        .filter(WalletTransaction.wallet_id == wallet.wallet_id)
+        .order_by(
+            WalletTransaction.created_at.desc(),
+            WalletTransaction.wallet_transaction_id.desc(),
+        )
+        .limit(20)
+        .all()
+    )
     return {
         "balance": wallet.balance,
         "transactions": transactions,
@@ -85,6 +97,7 @@ def change_password(
         )
 
     current_user.password_hash = hash_password(payload.new_password)
+    current_user.token_version += 1
     db.add(current_user)
     db.commit()
     return {"message": "Password updated successfully."}
